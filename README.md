@@ -6,7 +6,7 @@ RGB-D path planning for autonomous drones using a pre-trained vision-language mo
 
 vision2flight explores whether a drone can navigate around obstacles and complete assigned tasks using a vision-language model (VLM) for path planning and a learned flight controller for path following.
 
-The VLM receives a task in natural language, an RGB-D image, the drone's current state, and its exact dimensions. The depth channel provides information about the distance to surrounding objects. The VLM proposes a geometric path as a sequence of 3D waypoints without specifying speeds or arrival times.
+The VLM receives a task in natural language, an annotated RGB image, sampled depth and a relative goal. It selects image-space waypoints. The tool uses camera geometry and the full depth frame to convert them into a short 3D path.
 
 A feasibility checker tests whether the drone fits along the proposed path. If a segment fails, the checker describes the problem in text. The VLM receives this feedback at runtime and proposes revised waypoints. Its weights remain fixed.
 
@@ -20,31 +20,146 @@ Can a drone use a pre-trained VLM and an RL flight controller to navigate throug
 
 ## Methodology
 
-### Stage 1 — Flight Controller Training
+### Stage 1 — Interactive simulation
 
-1. Generate reference paths with varying lengths, curvatures, and altitude changes.
-2. Train the controller in simulation to follow each path using the drone's state and upcoming waypoints.
-3. Introduce disturbances during training so the controller learns to recover from deviations.
-4. Use the trained controller for flight execution.
+Run from the repository root with uv and Python 3.12.
 
-### Stage 2 — Path Planning and Flight Execution
+```sh
+uv sync --locked
+uv run vision2flight
+```
 
-1. Provide the pre-trained VLM with the task, drone dimensions, current state, and RGB-D observation.
-2. Request a sequence of 3D waypoints for the current planning horizon.
-3. Check the proposed path against the drone's dimensions and observed obstacles.
-4. If the path is infeasible, return a textual explanation to the VLM and check the revised waypoints.
-5. Let the controller follow the first section of the accepted path.
-6. Update the VLM's observations and repeat the planning cycle as the drone progresses toward the goal.
+Camera rendering runs on a dedicated thread so MuJoCo cannot replace the graphics context used by the Pygame window. On Linux with Wayland, it defaults to EGL. You can override the backend with `MUJOCO_GL`.
+
+The drone starts hovering at 1 m in an 18 × 10 × 5 m freight hall. With `--planner astar` the cyan line shows the planned route above containers, around pillars and under a bridge. Cross the six numbered rings in order. The short line on each map marker points in the required direction. The selected ring is yellow and the display shows its height and the required altitude change. Completed markers turn green. Any physical contact freezes the simulation and displays the object name.
+
+Rings are virtual checkpoints with a 65 cm radius. Only the drone center needs to cross the disk in the indicated direction. The pilot sees rings overlaid on the front view. They are absent from physical geometry, raw RGB-D and range observations. Edit the map in `src/vision2flight/simulation/course.xml` and the ordered ring centers and normals in `src/vision2flight/path_planning/astar.py`.
+
+| Keys | Action |
+| --- | --- |
+| W / S | Forward / backward |
+| A / D | Left / right |
+| Space / Shift | Climb / descend |
+| Q / E | Turn left / right |
+| R / Esc | Reset / quit |
+
+Release the keys to brake and hover. MuJoCo simulates a 35 g rigid body with a 13 × 13 × 5 cm collision box. A feedback controller applies collective thrust and attitude torques. This is a simplified Crazyflie-sized model with ideal sensors. Individual motors, battery limits and camera payload dynamics are outside this first version.
+
+The Python API is available via `from vision2flight import Simulation`.
+
+- `step(forward, left, up, yaw_rate)` advances 20 ms at 200 Hz physics unless contact ends the step early. Commands are heading-relative velocities in m/s and yaw rate in rad/s. It returns the first contacted object name or `None`.
+- `observe()` returns position, orientation, linear velocity, angular rates, contact, time, six body-axis ranges and aligned front RGB and metric depth arrays (320 × 240, 70° vertical field of view). Depth measures distance along the optical axis. The camera sits 6.6 cm ahead of the center. Only the display clips depth to 6 m.
+- `ranges()` measures from the body center along front, rear, left, right, up and down. Single rays can miss narrow objects. Account for the hull and braking distance when choosing clearance.
+- `reset()` restores the initial hover. Call `close()` to release rendering resources.
+
+Run `uv run --extra train python -m unittest -v` to test policy export, mid-flight updates, delayed plans, obstacle response and experiment storage.
+
+### Stage 2 — Path following without a VLM
+
+#### Try a flight
+
+```sh
+uv run vision2flight --course random
+uv run vision2flight --course 123 --planner astar --controller baseline
+uv run vision2flight --course 123 --planner astar --controller ppo --replan --obstacle --gust 0.45
+```
+
+Omit the controller to fly manually. A planner alone shows a guide line. Automatic flight requires a planner and either `baseline`, `ppo` or a checkpoint file. Names resolve to the highest numbered experiment containing the relevant weights. The original course is `standard`. Use the printed numeric seed to repeat a random course.
+
+- `--replan` streams 2.4 seconds of A* trajectory at a time. Subsequent messages revise lateral waypoints every 1.6 seconds. Every fifth message cycle takes 2.9 seconds, leaving a gap. The pilot sees the current plan in cyan.
+- `--obstacle` introduces a physical block after planning and removes it three seconds later. Press B to schedule another block when enough path remains.
+- `--gust 0.45` adds independent velocity impulses of up to 0.45 m/s per axis every four seconds, starting at 2.5 seconds.
+
+#### Train and compare
+
+```sh
+uv run --extra train vision2flight-train --device cuda
+uv run python -m vision2flight.controller.compare --seed 950000 --courses 12
+```
+
+The headless trainer defaults to 480 updates, four optimization epochs per update, 1,024 environments and 48 decisions per rollout. This gives 23,592,960 samples. Eight new seeded courses are generated every 20 updates. The terminal prints training progress and paired validation against the baseline every 60 updates. Use `--updates`, `--epochs`, `--envs`, `--courses`, `--checkpoint-every` and `--interval` to change the schedule. The seed defaults to 42.
+
+The baseline uses six linear feedback weights trained by cross-entropy policy search. Run `uv run vision2flight-baseline` to fit a new baseline. Use `--baseline <file.npy>` to pin the reference for training or comparison. The comparison command also accepts `--ppo <file.npz>` and `--output <new-file.csv>`.
+
+Experiments live under `src/vision2flight/controller/models/{baseline,ppo}/experiment-N/`. The two series are numbered independently. Existing runs are preserved. Use `--run <empty-directory>` to override the destination. The baseline saves `policy.npy`. PPO saves the following files.
+
+| File | Contents |
+| --- | --- |
+| `config.json`, `baseline.json` | Settings and paired baseline scores |
+| `step-N.npz`, `latest.npz` | Atomic inference checkpoints every 20 updates and before each validation |
+| `metrics.csv` | Validation history and training rewards |
+| `best.npz`, `best.json` | Selected actor and scores. Selection prioritizes avoiding collisions, finishing routes and stopping before tracking quality |
+
+To inspect training without changing its environment, run a separate viewer. R reloads a checkpoint. In watch mode the arrow keys select earlier or later validated checkpoints. Esc closes only the viewer.
+
+```sh
+uv run --no-sync vision2flight --course random --planner astar --controller src/vision2flight/controller/models/ppo/experiment-3/best.npz --replan
+uv run --no-sync vision2flight --course 900000 --planner astar --watch src/vision2flight/controller/models/ppo/experiment-3 --replan --obstacle
+```
+
+#### Controller and planner interface
+
+A* searches a 26-connected 0.5 m grid. Each ring defines entry, center and exit points. The planner tests edges against axis-aligned bounds expanded by 32 cm on each side. Smoothing and revised previews can change clearance. The nominal speed is 0.85 m/s.
+
+One PPO actor produces three residual velocity commands and a hold decision at 10 Hz. The stabilizer receives filtered commands at 50 Hz. Yaw follows the next 0.6 seconds of path. Holding freezes trajectory progress while physics continues. The actor uses tracking state, velocity preview, range information and a flag for an expiring path. Six ideal beams sample the upcoming path. Two additional near-side beams compare current returns with the known static map. These measurements can miss obstacles. RGB-D perception and automatic detours remain future work.
+
+The planner registry is in `path_planning/`. A future planner can call `Execution.replace_path(points, final=False)` with successive N × 3 absolute waypoints in metres. The splice uses the current reference position and preserves flight state and ring progress. Send `final=True` for the last segment. A caller must check feasibility before submission. `RollingPlan` simulates revisions and delays without calling a VLM.
+
+Training uses reduced dynamics on the GPU with randomized response times, drift, velocity impulses, new route segments and temporary blockages. The actor learns the hold output jointly with the velocity corrections using PPO and an auxiliary classification loss. The reference clock pauses on a hold. Evaluation runs full flights with MuJoCo contacts.
+
+#### Paired evaluation
+
+The terminal reports PPO minus baseline. Rate differences are percentage points. Both controllers receive the same course, revision schedule and disturbances. Tracking metrics use flights without a block so that early contact cannot artificially improve a tracking score. Blocked runs count as stopped when mean speed is below 0.10 m/s during the final two seconds of the blockage and the flight has no contact. Finishing requires all six rings without contact. The baseline has no learned stop output. Its comparisons include this difference in functionality.
+
+The final check of PPO experiment 3 used 12 previously unused layouts (seeds 950000–950011), with and without a three-second blockage, rolling plans and 0.45 m/s impulses. The 24 PPO flights finished without contact. All 12 blocked flights passed the stop criterion. Baseline experiment 1 completed all 12 clear flights and contacted the block in all 12 blocked flights. Mean tracking RMS on clear flights was 5.46 cm for PPO and 7.56 cm for the baseline. Minimum estimated clearance from the block was 29.4 cm for PPO using a bounding sphere around the drone. See [final-test.csv](src/vision2flight/controller/models/ppo/experiment-3/final-test.csv). Earlier validation logs predate the side-beam and hover damping adjustments.
+
+### Stage 3 — Local Qwen3-VL waypoint planning
+
+The second planner lives in `src/vision2flight/path_planning/vlm/`. It uses the frozen [Qwen3-VL-2B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct) model with a constrained call to `set_waypoints`. No fine-tuning is required.
+
+#### One-time setup
+
+```sh
+uv sync --extra vlm --extra train
+uv run --no-sync vision2flight-vlm install
+```
+
+Installation downloads one pinned snapshot into `models/vlm/Qwen3-VL-2B-Instruct/` in the repository root. This directory is ignored by Git. Allow about 4.3 GB of disk space. Only the explicit install command contacts Hugging Face. Inference uses local files, with Hub access disabled. Override the directory with `--model-dir`.
+
+#### Flight and timing
+
+```sh
+uv run --no-sync vision2flight --planner vlm --controller ppo --course standard
+uv run --no-sync vision2flight --planner vlm --controller ppo --course 123 --task "Approach the yellow gate through open space"
+MUJOCO_GL=egl uv run --no-sync vision2flight-vlm benchmark --runs 20 --points 2
+MUJOCO_GL=egl uv run --no-sync vision2flight-vlm rollout --seconds 30
+```
+
+Use a CUDA GPU for interactive flight. The headless commands also accept `--device cpu`. The benchmark repeats the initial frame and reports model loading, first call and warm median/p95 from RGB-D input to checked waypoint output. It excludes camera rendering, transfer to the controller and physics. The rollout runs the asynchronous planner with PPO and reports gate count and contacts. The VLM handles its own replanning. Use `--replan` only with A*.
+
+#### Image-space tool
+
+The model sees the current RGB frame with labeled pixels, optical depth values at those locations, the relative goal, and the task. The known next ring is projected as G when in view. This is a simulation hint. The raw sensor images remain unchanged. The other markers sample a 3 × 3 grid. The pilot can see the resulting path in cyan.
+
+The tool filters the marker list using target direction and observed clearance. The default call selects two marker/distance pairs in four tokens. The first distance level is restricted to 3–5 and the second to 6–10. For example, `G4G8` requests points at 1 m and 2 m on the ray through G. Each distance level is 25 cm. Digit 0 encodes level 10. Distances are absolute from the same camera pose. The tool also accepts explicit pixel coordinates and levels from 1 through 10. Decoding uses the unchanged output weights for the allowed symbols and a per-call KV cache.
+
+The tool unprojects the selected pixels with the camera's vertical field of view, position and rotation. It caps distance against optical depth, samples the proposed segments with a hull margin and keeps a valid prefix. The planner discards old answers after a ring change or significant motion and checks the splice against the captured depth again. A rejected proposal is reported in the next prompt. After repeated rejections the camera turns to inspect other directions. PPO follows the current segment while one worker plans the next one. When the horizon expires it can hold. The simulator turns toward the active target when the camera needs to reacquire it.
+
+In one 60-second offline flight on the standard course, the drone passed three of six rings without contact. The 40 actual model calls had a median latency of 126 ms, excluding frames rejected before inference. In a separate back-to-back benchmark on the same laptop GPU, 20 warm calls on the initial frame had a median of 367.5 ms and p95 of 421.1 ms. The two workloads have different spacing between calls.
+
+This is experimental local planning. A single depth frame cannot certify unseen space. The pilot still uses known ring coordinates and the controller's simulated range sensors. Free-form tasks guide waypoint selection within the gate mission. They do not define new mission completion conditions automatically.
 
 ## Reward Function
 
-The reward function applies only to the flight controller during training. It rewards progress along the reference path and stable flight while penalizing deviations, abrupt control inputs, and loss of control.
+PPO penalizes tracking error, abrupt commands, acceleration changes, incorrect hold decisions, speed during stops and insufficient clearance. Contact ends MuJoCo evaluation.
+
+The planned obstacle avoidance reward prioritizes collision avoidance and clearance. It rewards stable progress and penalizes tracking error on clear segments, abrupt commands and loss of control. When blocked, reduce the tracking penalty and reward safe braking or a clear detour. End the episode on contact. Test unnecessary stops separately to detect policies that simply hover.
 
 The VLM uses the feasibility checker's messages as context for its next prediction. No model parameters are updated during flight.
 
 ## Evaluation
 
-The experiment will test whether the drone can navigate an obstacle course and complete an assigned task in simulation. Each task will have a specific success condition. For the warehouse task, the drone must pass through the doorway without a collision and hold position above the correct landing pad.
+The experiment will test whether the drone can navigate an obstacle course and complete an assigned task in simulation. Each task will have a specific success condition. For the freight hall task, the drone must cross all six rings in order without contact.
 
 The evaluation will measure the following outcomes across repeated runs.
 
@@ -65,10 +180,14 @@ To assess real-time performance, we will compare planning latency with the time 
 
 ## Roadmap
 
-- [ ] Set up the drone simulation and onboard RGB-D camera
-- [ ] Generate reference paths for controller training
-- [ ] Train the RL flight controller to follow paths under disturbances
-- [ ] Integrate the pre-trained VLM for receding-horizon path planning
+- [x] Set up the drone simulation, RGB-D camera, range sensors and obstacle course
+- [x] Generate reference paths for controller training
+- [x] Train a baseline policy on clear paths
+- [x] Train the RL flight controller to follow paths under disturbances
+- [x] Learn to stop and resume on temporarily blocked paths
+- [x] Test revised and delayed short-horizon plans
+- [ ] Learn detours and rejoining the path
+- [x] Integrate the pre-trained VLM for receding-horizon path planning
 - [ ] Implement feasibility checks and textual feedback
 - [ ] Connect the planner and flight controller in simulation
 - [ ] Evaluate obstacle navigation, task completion, and real-time performance

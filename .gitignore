@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+/policy.npy
+
+# Local model downloads and training outputs
+/models/
+/src/vision2flight/controller/models/
+
+# Hugging Face caches inside the repository
+.huggingface/
+.cache/huggingface/

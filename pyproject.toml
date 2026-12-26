@@ -1,0 +1,24 @@
+[project]
+name = "vision2flight"
+version = "0.1.0"
+description = "RGB-D path planning for autonomous drones using a pre-trained vision-language model and a reinforcement learning controller."
+readme = "README.md"
+authors = [
+    { name = "Yxnnxck", email = "yannick.immler@web.de" }
+]
+requires-python = ">=3.12"
+dependencies = ["mujoco==4.2.0", "numpy==2.5.5", "pygame-ce==2.5.9"]
+
+[project.scripts]
+vision2flight = "vision2flight.simulation.fly:main"
+vision2flight-train = "vision2flight.controller.train:main"
+vision2flight-baseline = "vision2flight.controller.baseline:main"
+vision2flight-vlm = "vision2flight.path_planning.vlm.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
+
+[project.optional-dependencies]
+train = ["torch==2.16.0"]
+vlm = ["torch==2.16.0", "transformers==5.27.1", "pillow>=12", "huggingface-hub>=1.0"]

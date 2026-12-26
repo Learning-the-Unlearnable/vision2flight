@@ -1,0 +1,56 @@
+<mujoco model="Freight yard">
+  <option timestep="0.005" integrator="implicitfast"/>
+  <statistic extent="10" center="5 0 1.5"/>
+  <visual>
+    <map znear=".001" zfar="3"/>
+    <headlight ambient=".45 .45 .45" diffuse=".55 .55 .55"/>
+    <quality shadowsize="1024"/>
+  </visual>
+  <asset>
+    <texture name="tiles" type="2d" builtin="checker" rgb1=".31 .37 .42" rgb2=".39 .45 .5" width="128" height="128"/>
+    <material name="floor" texture="tiles" texrepeat=".5 .5" texuniform="true"/>
+  </asset>
+  <default>
+    <geom type="box" rgba=".65 .74 .8 1" solref=".012 1"/>
+    <default class="trim">
+      <geom contype="0" conaffinity="0" group="2"/>
+    </default>
+  </default>
+  <worldbody>
+    <light pos="4 0 4.95" dir=".25 .2 -1" type="directional" diffuse=".4 .4 .4"/>
+    <geom name="floor" pos="7 0 -.1" size="9 5 .1" material="floor"/>
+    <geom name="ceiling" pos="7 0 5.1" size="9 5 .1"/>
+    <geom name="left" pos="7 5.1 2.5" size="9 .1 2.5"/>
+    <geom name="right" pos="7 -5.1 2.5" size="9 .1 2.5"/>
+    <geom name="start" pos="-2.1 0 2.5" size=".1 5 2.5"/>
+    <geom name="end" pos="16.1 0 2.5" size=".1 5 2.5"/>
+    <geom name="cargo01" pos="1 3.3 .8" size="1.7 .8 .8" rgba=".1 .48 .7 1"/>
+    <geom name="cargo02" pos="2 -3.2 1" size=".8 1.5 1" rgba=".85 .34 .15 1"/>
+    <geom name="cargo03" pos="4.3 1 1.45" size=".8 1.8 1.45" rgba=".92 .4 .16 1"/>
+    <geom name="cargo04" pos="6 3.6 .8" size="1.6 .75 .8" rgba=".12 .56 .53 1"/>
+    <geom name="cargo05" pos="7.5 -.2 1.7" size="1.6 .75 1.7" rgba=".13 .45 .7 1"/>
+    <geom name="cargo06" pos="6 -3.4 .7" size="1.35 .8 .7" rgba=".94 .64 .15 1"/>
+    <geom name="cargo07" pos="11.1 -1.6 1.6" size=".75 1.8 1.6" rgba=".12 .55 .52 1"/>
+    <geom name="cargo08" pos="14.8 2.7 1" size=".75 1.9 1" rgba=".85 .34 .15 1"/>
+    <geom name="cargo09" pos="14 -4 .75" size="1.5 .75 .75" rgba=".13 .45 .7 1"/>
+    <geom name="pier1" type="cylinder" pos="4 -1.9 2.5" size=".42 2.5" rgba=".98 .72 .2 1"/>
+    <geom name="pier2" type="cylinder" pos="8 1.85 2.5" size=".5 2.5" rgba=".98 .72 .2 1"/>
+    <geom name="pier3" type="cylinder" pos="13 -1.8 2.5" size=".45 2.5" rgba=".98 .72 .2 1"/>
+    <geom name="pier4" type="cylinder" pos="10 3.7 2.5" size=".4 2.5" rgba=".98 .72 .2 1"/>
+    <geom name="bridge" pos="9 -3 2.45" size="1.3 1.9 .22" rgba=".91 .38 .16 1"/>
+    <geom name="support" pos="8 -4.5 1.2" size=".2 .2 1.2"/>
+    <geom name="support2" pos="8 -1.45 1.2" size=".2 .2 1.2"/>
+    <geom name="bay_back" pos="11.4 4.5 1.5" size="1.4 .15 1.5"/>
+    <geom name="bay_side" pos="11 2.5 1.5" size=".15 1.9 1.5"/>
+    <geom name="bay_roof" pos="12 3.5 2.95" size="1 .95 .15"/>
+    <body name="blocker" mocap="true" pos="0 0 -3">
+      <geom name="block" type="box" size=".22 .22 .22" rgba="1 .08 .15 1"/>
+    </body>
+    <body name="drone" pos="0 0 1">
+      <freejoint/>
+      <inertial pos="0 0 0" mass=".035" diaginertia=".000018 .000018 .000032"/>
+      <geom name="hull" size=".065 .065 .025" rgba=".12 .14 .16 1"/>
+      <camera name="front" pos=".066 0 0" xyaxes="0 -1 0 0 0 1" fovy="70"/>
+    </body>
+  </worldbody>
+</mujoco>
