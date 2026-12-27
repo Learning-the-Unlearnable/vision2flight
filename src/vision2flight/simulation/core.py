@@ -21,6 +21,8 @@ class Simulation:
                       mj.MjModel.from_xml_path(str(Path(__file__).with_name("course.xml"))))
         self.data = mj.MjData(self.model)
         self.body = self.model.body("drone").id
+        self.open_field = False
+        self.speed = .85
         self.renderer = None
         self.reset()
         # The A* map is available before flight. Keep a frozen scan reference
@@ -33,6 +35,8 @@ class Simulation:
         mj.mj_forward(self.model, self.data)
         self.collision = None
         self.hold = self.data.qpos[:3].copy()
+        self.command = np.zeros(3)
+        self.turn = 0.
 
     @property
     def rotation(self):
@@ -47,9 +51,20 @@ class Simulation:
         if self.collision is not None:
             return self.collision
         c, s = np.cos(self.yaw), np.sin(self.yaw)
-        velocity = np.clip([c*forward - s*left, s*forward + c*left, up], -1, 1)
+        limit = max(1., self.speed + .15)
+        velocity = np.clip([c*forward - s*left, s*forward + c*left, up], -limit, limit)
+        yaw_rate = np.clip(yaw_rate, -1.5, 1.5)
+        if self.open_field:
+            # Keep world velocity continuous across yaw changes, replans and
+            # controller handovers. Limit the vector, including diagonal motion.
+            dt = 4*self.model.opt.timestep
+            velocity *= min(1., self.speed/max(np.linalg.norm(velocity), 1e-8))
+            delta = velocity-self.command
+            self.command += delta*min(dt/.16, 1.55*dt/max(np.linalg.norm(delta), 1e-8))
+            self.turn += np.clip((yaw_rate-self.turn)*dt/.15, -2.6*dt, 2.6*dt)
+            velocity, yaw_rate = self.command, self.turn
         for _ in range(4):
-            self._stabilize(velocity, np.clip(yaw_rate, -1.5, 1.5))
+            self._stabilize(velocity, yaw_rate)
             mj.mj_step(self.model, self.data)
             mj.mj_forward(self.model, self.data)
             for contact in self.data.contact:
@@ -69,6 +84,9 @@ class Simulation:
         # Increase velocity damping at a stationary setpoint for gust recovery.
         damping = 5. if velocity.any() else 8.
         accel = np.clip(12 * error + damping * (velocity - d.qvel[:3]), -4, 4)
+        if self.open_field:
+            horizontal = np.linalg.norm(accel[:2])
+            accel[:2] *= min(1., 1.9/max(horizontal, 1e-8))
         accel[2] += 9.81
         # Align body Z with requested acceleration using body-frame torques.
         direction = rot.T @ accel / np.linalg.norm(accel)
@@ -124,7 +142,11 @@ class Simulation:
         r.disable_depth_rendering()
         rgb = r.render()
         r.enable_depth_rendering()
-        return rgb, r.render()
+        depth = r.render()
+        if self.open_field:
+            from .rings import render_hoops
+            render_hoops(self, rgb, depth)
+        return rgb, depth
 
     def close(self):
         if self.renderer is not None:

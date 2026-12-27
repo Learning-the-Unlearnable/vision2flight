@@ -1,4 +1,5 @@
 """Reproducible random freight yards, compiled before physics initialization."""
+import secrets
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -39,7 +40,33 @@ def random_xml(rng):
     return ET.tostring(root.getroot(), encoding="unicode")
 
 
-def course(seed=None, provider="astar"):
+def map_options(parser):
+    parser.add_argument("--map", choices=["freight", "rings", "slalom"], default="freight")
+    parser.add_argument("--speed", type=float, help="Cruise speed in m/s (0.3 to 3)")
+
+
+def select_course(parser, args):
+    if args.course == "rings":
+        args.map = "rings"
+        args.course = "standard"
+    if args.speed is None:
+        args.speed = .85 if args.map == "freight" else 1.7
+    if not .3 <= args.speed <= 3:
+        parser.error("--speed must be between 0.3 and 3 m/s")
+    if args.course == "random":
+        args.course = secrets.randbelow(2**31)
+    elif args.course == "standard":
+        args.course = None
+    elif args.course.isdecimal():
+        args.course = int(args.course)
+    else:
+        parser.error("Choose --course standard, random or a nonnegative seed")
+
+
+def course(seed=None, provider="astar", map_name="freight"):
+    if seed == "rings" or map_name in ("rings", "slalom"):
+        from .rings import open_field
+        return open_field(None if seed == "rings" else seed, provider, map_name == "slalom")
     if seed is None:
         sim = Simulation()
         return sim, RINGS, plan(provider, sim, RINGS)

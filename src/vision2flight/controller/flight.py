@@ -6,14 +6,19 @@ from ..simulation.challenge import Blockage
 from .baseline import DT, SPEED, Flight as Baseline
 
 
-def reference(path):
+def reference(path, speed=SPEED, rolling=False):
     distance = np.r_[0., np.linalg.norm(np.diff(path, axis=0), axis=1).cumsum()]
-    t = np.arange(0., distance[-1]/SPEED+1.6, DT)
-    raw = np.column_stack([np.interp(t*SPEED, distance, axis) for axis in path.T])
+    t = np.arange(0., distance[-1]/speed+1.6, DT)
+    raw = np.column_stack([np.interp(t*speed, distance, axis) for axis in path.T])
     # Round sharp lattice turns with a short symmetric filter.
     kernel = np.exp(-.5*(np.arange(-30, 31)/10)**2)
-    positions = np.column_stack([np.convolve(np.pad(x, 30, mode="edge"),
-                                            kernel/kernel.sum(), mode="valid") for x in raw.T])
+    padded = np.pad(raw, ((30, 30), (0, 0)), mode="edge")
+    if rolling:
+        # A revision starts mid-flight. Preserve the starting position and
+        # velocity instead of adding a new acceleration ramp on every update.
+        padded[:30] = 2*raw[0] - raw[30:0:-1]
+    positions = np.column_stack([np.convolve(x, kernel/kernel.sum(), mode="valid")
+                                 for x in padded.T])
     return np.column_stack((positions, np.gradient(positions, DT, axis=0)))
 
 
@@ -49,7 +54,7 @@ class Policy:
         self.holding = False
         self.integrated = weights[0].shape[1] == 21
 
-    def follow(self, sim, preview, stale, tick):
+    def follow(self, sim, preview, stale, tick, approach=None):
         target, vel = preview[0, :3], preview[0, 3:]
         if tick % 5 == 0:
             obs = np.r_[5*(target-sim.data.qpos[:3]), vel-sim.data.qvel[:3], vel,
@@ -67,13 +72,20 @@ class Policy:
                 obs = np.r_[obs, np.isfinite(gap), max(0., 1-gap), stale]
             action = predict(self.weights, obs)
             self.holding = self.integrated and action[3] > 0
-            self.request = np.clip(preview[6, 3:] + 1.8*(target-sim.hold) + .55*action[:3], -1, 1)
+            limit = max(1., sim.speed + .15)
+            self.request = np.clip(preview[6, 3:] + 1.8*(target-sim.hold) + .55*action[:3], -limit, limit)
         if self.holding:
             self.command.fill(0)
             self.turn = 0.
             sim.step()
             return
-        self.command += .18*(self.request-self.command)
+        request = self.request
+        if approach is not None:
+            # Reserve braking distance for the upcoming change of direction.
+            remaining = np.linalg.norm(approach-sim.data.qpos[:3])
+            cruise = np.sqrt(.45**2 + 2*1.1*max(0., remaining-.45))
+            request = request*min(1., cruise/max(np.linalg.norm(request), 1e-8))
+        self.command += .18*(request-self.command)
         c, s = np.cos(sim.yaw), np.sin(sim.yaw)
         dx, dy = preview[30, :2]-target[:2]
         yaw = np.arctan2(c*dy-s*dx, c*dx+s*dy)
@@ -85,7 +97,9 @@ class Policy:
 
 class Execution:
     """Physics time continues during stops. The path clock advances on follow."""
-    def __init__(self, path, weights, rings, obstacle=False, replan=False):
+    def __init__(self, path, weights, rings, obstacle=False, replan=False, speed=SPEED):
+        self.speed = speed
+        self.approach = None
         self.rings = rings
         self.baseline = isinstance(weights, np.ndarray)
         self.tracker = Baseline(path, weights, rings) if self.baseline else Policy(weights)
@@ -102,13 +116,14 @@ class Execution:
         if (points.ndim != 2 or points.shape[1] != 3 or len(points) < 2
                 or not np.isfinite(points).all()):
             raise ValueError("Expected at least two finite XYZ points")
+        rolling = not final and hasattr(self, "ref") and self.tick > 0
         if hasattr(self, "ref"):
             anchor = self.target[:3]
             if np.linalg.norm(points[0]-anchor) > 1e-6:
                 points = np.vstack([anchor, points])
         if np.any(np.linalg.norm(np.diff(points, axis=0), axis=1) < 1e-6):
             raise ValueError("Repeated adjacent waypoints")
-        self.ref = reference(points)
+        self.ref = reference(points, self.speed, rolling)
         self.index = self.origin = 0
         self.final = final
         if not final:
@@ -154,10 +169,14 @@ class Execution:
         if self.baseline:
             self.tracker.follow(sim, preview[0, :3], preview[15, :3])
         else:
-            self.tracker.follow(sim, preview, self.stale, self.tick)
+            self.tracker.follow(sim, preview, self.stale, self.tick, self.approach)
             self.holding = self.tracker.holding
         self.hold_ticks += int(self.holding)
-        if not self.holding and i+1 < len(self.ref):
+        # Don't let the path clock outrun the drone during a smooth start.
+        forward = self.target[3:]
+        lagging = (sim.open_field and (self.target[:3]-sim.hold) @ forward
+                   > .35*max(.1, np.linalg.norm(forward)))
+        if not self.holding and not lagging and i+1 < len(self.ref):
             self.index += 1
         if self.passed < len(self.rings) and self.rings[self.passed].crossed(pos, sim.data.qpos[:3]):
             self.passed += 1
@@ -171,7 +190,7 @@ class Execution:
 def evaluate(course, weights, gusts, obstacle=False, replan=False):
     sim, rings, path = course
     sim.reset()
-    run = Execution(path, weights, rings, obstacle, replan)
+    run = Execution(path, weights, rings, obstacle, replan, sim.speed)
     errors, tilt, heading, rates, stopped = [], [], [], [], []
     for _ in range(2*len(run.ref)+250):
         if run.finished or sim.collision:

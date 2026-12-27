@@ -6,7 +6,7 @@ RGB-D path planning for autonomous drones using a pre-trained vision-language mo
 
 vision2flight explores whether a drone can navigate around obstacles and complete assigned tasks using a vision-language model (VLM) for path planning and a learned flight controller for path following.
 
-The VLM receives a task in natural language, an annotated RGB image, sampled depth and a relative goal. It selects image-space waypoints. The tool uses camera geometry and the full depth frame to convert them into a short 3D path.
+On the freight courses, the VLM receives a task in natural language, an annotated RGB image, sampled depth and a relative goal. On the rings and slalom maps, the model chooses the ring sequence from the instruction and the front camera image. It selects image-space waypoints. The tool uses camera geometry and the full depth frame to convert them into a short 3D path.
 
 A feasibility checker tests whether the drone fits along the proposed path. If a segment fails, the checker describes the problem in text. The VLM receives this feedback at runtime and proposes revised waypoints. Its weights remain fixed.
 
@@ -62,6 +62,14 @@ Run `uv run --extra train python -m unittest -v` to test policy export, mid-flig
 uv run vision2flight --course random
 uv run vision2flight --course 123 --planner astar --controller baseline
 uv run vision2flight --course 123 --planner astar --controller ppo --replan --obstacle --gust 0.45
+```
+
+Select the map independently with `--map freight` (default), `--map rings` or `--map slalom`. Each has fixed positions by default. Use `--course random` for a new layout on each launch or pass the printed seed to repeat it. R resets the current layout. The legacy `--course rings` selects the standard rings map. On the open map, manual flight and A* use red, blue, green in order and allow crossing from either side. The front view shows visible hoops. The map uses their actual colors.
+
+```bash
+uv run --no-sync vision2flight --map rings
+uv run --no-sync vision2flight --map rings --course random
+uv run --no-sync vision2flight --map rings --course 99 --planner astar --controller ppo
 ```
 
 Omit the controller to fly manually. A planner alone shows a guide line. Automatic flight requires a planner and either `baseline`, `ppo` or a checkpoint file. Names resolve to the highest numbered experiment containing the relevant weights. The original course is `standard`. Use the printed numeric seed to repeat a random course.
@@ -126,6 +134,16 @@ uv run --no-sync vision2flight-vlm install
 
 Installation downloads one pinned snapshot into `models/vlm/Qwen3-VL-2B-Instruct/` in the repository root. This directory is ignored by Git. Allow about 4.3 GB of disk space. Only the explicit install command contacts Hugging Face. Inference uses local files, with Hub access disabled. Override the directory with `--model-dir`.
 
+#### Keep Qwen loaded between flights
+
+From the repository root, copy `.env.example` to `.env` once if needed. Start the server in a separate terminal and leave it open for all flights. It binds to 127.0.0.1 and loads the existing local weights once. Stop with Ctrl+C to release GPU memory.
+
+```bash
+uv run --no-sync vision2flight-vlm serve
+```
+
+The example sets `V2F_BACKEND=server`, `V2F_DEVICE=cuda`, `V2F_PORT=18421` and `V2F_MODEL_DIR=models/vlm/Qwen3-VL-2B-Instruct`. Clients report the connected server's device and PID. The server owns the model directory and device. Restart it after changing either setting. Command-line options override environment variables, which override the working directory's `.env`. Without configuration the backend defaults to in-process loading. Use `--backend local` to select it explicitly. Manual flight and A* require no model server.
+
 #### Flight and timing
 
 ```sh
@@ -135,9 +153,36 @@ MUJOCO_GL=egl uv run --no-sync vision2flight-vlm benchmark --runs 20 --points 2
 MUJOCO_GL=egl uv run --no-sync vision2flight-vlm rollout --seconds 30
 ```
 
-Use a CUDA GPU for interactive flight. The headless commands also accept `--device cpu`. The benchmark repeats the initial frame and reports model loading, first call and warm median/p95 from RGB-D input to checked waypoint output. It excludes camera rendering, transfer to the controller and physics. The rollout runs the asynchronous planner with PPO and reports gate count and contacts. The VLM handles its own replanning. Use `--replan` only with A*.
+Use a CUDA GPU for interactive flight. For CPU inference pass `--device cpu` to the server or use `--backend local --device cpu`. The benchmark repeats the initial frame and reports model loading, first call and warm median/p95 from RGB-D input to checked waypoint output. It excludes camera rendering, transfer to the controller and physics. In server mode it includes local communication. The rollout runs the asynchronous planner with PPO and reports gate count and contacts. The VLM handles its own replanning. Use `--replan` only with A*.
 
-#### Image-space tool
+#### Front camera and slalom
+
+Manual flight, A* and Qwen use the same body-mounted 320 × 240 RGB-D camera on both ring maps. Turning, pitching and rolling change the image. The simulator intersects camera rays with the virtual hoops and checks depth against the scene, so nearer objects hide distant hoops. The top-down display is only for the pilot.
+
+- `--map rings` has three hoops and an open floor. The default order is red, blue, green.
+- `--map slalom` has five hoops, tall pylons and two low barriers. The standard course goes through red, blue, green, yellow and purple at heights of 2, 4.5, 2, 5 and 2 metres. Random layouts vary the side, lateral offsets and heights. A custom order can leave the next hoop behind an obstacle.
+- `--speed` sets cruise speed in m/s from 0.3 to 3. The ring maps default to 1.7 m/s, freight to 0.85 m/s. Higher settings can increase tracking error. The console displays measured speed.
+
+```bash
+uv run --no-sync vision2flight --map slalom
+uv run --no-sync vision2flight --map slalom --course random --planner astar --controller ppo
+uv run --no-sync vision2flight --map slalom --planner vlm --controller ppo --speed 1.7
+uv run --no-sync vision2flight --map rings --planner vlm --controller ppo --task "Fliege durch den roten Ring"
+MUJOCO_GL=egl uv run --no-sync vision2flight-vlm rollout --map slalom --course 42 --seconds 50
+MUJOCO_GL=egl uv run --no-sync vision2flight-vlm benchmark --map rings --runs 10
+```
+
+Qwen chooses a sequence of distinct colors once per mission. Only crossings in that order advance the mission. Either direction counts. Press R to restart and interpret the task again. The server retains the model weights. Each waypoint request starts a fresh model context. The planner keeps the selected order and a filtered 3D estimate for each observed color until reset.
+
+If the target leaves the image, the drone continues along its current plan. When it needs another plan, it turns and adjusts altitude toward the last RGB-D estimate. If the target remains hidden, the drone scans toward three heights (3, 1.2 and 5.2 metres), checking vertical clearance as it moves. After three unsuccessful sweeps it hovers and keeps observing. A fully occluded hoop can require a different approach. The planner has no global obstacle route.
+
+On the ring maps, the simulator smooths changes in commanded world velocity and yaw rate across flight, search and braking. The VLM controller starts slowing down as it approaches the measured hoop position and settles into a hover after the last crossing. Cruise speed remains configurable. Allow extra time for acceleration and turns.
+
+For each update Qwen receives the current color, the front image and visible ring measurements estimated by fitting circles to RGB-D rim pixels. It predicts four pixel and distance triples. For example, `[x=150,y=012,d=6]` means pixel (150,12) and six metres from the camera at capture time. Each distance is 1–9 whole metres along the world-space unit ray, capped at the measured optical depth converted to ray distance minus 0.28 m. For faster decoding the system drafts four points along the measured center ray at 1, 2, 3 and 4 m. Qwen checks every digit against its own constrained greedy output in one causal forward pass. Any disagreement triggers full sequential decoding. No A* path or ground-truth goal coordinates are supplied.
+
+The planner requests a new capture two physics ticks (40 ms) after processing a prediction, at the next available frame. One inference runs at a time while PPO follows the current path. New waypoints replace the remaining path at the current reference position. Passed or duplicate points are skipped and replies for a previous ring are discarded. If inference takes longer than the path lasts, the controller can pause. CPU inference may take many seconds per prediction.
+
+#### Freight course image-space tool
 
 The model sees the current RGB frame with labeled pixels, optical depth values at those locations, the relative goal, and the task. The known next ring is projected as G when in view. This is a simulation hint. The raw sensor images remain unchanged. The other markers sample a 3 × 3 grid. The pilot can see the resulting path in cyan.
 

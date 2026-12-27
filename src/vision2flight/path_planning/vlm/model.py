@@ -51,19 +51,23 @@ class Qwen:
             attn_implementation="sdpa").to(device).eval()
         self.ids = {c: self.tokenizer.convert_tokens_to_ids(c) for c in "ABCDEFGHIJ1234567890"}
 
+    def _inputs(self, image, prompt, prefix=""):
+        inputs = self.processor(images=image, return_tensors="pt")
+        patches = int(inputs.image_grid_thw.prod()) // self.processor.merge_size**2
+        vision = "<|vision_start|>" + "<|image_pad|>"*patches + "<|vision_end|>"
+        text = (f"<|im_start|>user\n{vision}{prompt}<|im_end|>\n"
+                "<|im_start|>assistant\n" + prefix)
+        ids = self.tokenizer(text, add_special_tokens=False, return_tensors="pt").input_ids
+        types = (ids == self.model.config.image_token_id).int()
+        batch = dict(input_ids=ids.to(self.device), mm_token_type_ids=types.to(self.device),
+                     **inputs.to(self.device))
+        return batch
+
     def arguments(self, image, prompt, labels, count):
         """Decode only legal letters and digits, using the original LM head rows."""
         torch = self.torch
         with torch.inference_mode():
-            inputs = self.processor(images=image, return_tensors="pt")
-            patches = int(inputs.image_grid_thw.prod()) // self.processor.merge_size**2
-            vision = "<|vision_start|>" + "<|image_pad|>"*patches + "<|vision_end|>"
-            text = (f"<|im_start|>user\n{vision}{prompt}<|im_end|>\n"
-                    "<|im_start|>assistant\n")
-            ids = self.tokenizer(text, add_special_tokens=False, return_tensors="pt").input_ids
-            types = (ids == self.model.config.image_token_id).int()
-            batch = dict(input_ids=ids.to(self.device), mm_token_type_ids=types.to(self.device),
-                         **inputs.to(self.device))
+            batch = self._inputs(image, prompt)
             # Require increasing requested distances. The actual path may
             # still be clipped or rejected by the depth check.
             bands = {1: ["1234567890"], 2: ["345", "67890"], 3: ["123", "456", "7890"]}
@@ -121,3 +125,85 @@ class Qwen:
         args = decode(code, pixels)
         path = set_waypoints(frame, args)
         return path, code, 1000*(perf_counter()-start)
+
+    def _choice(self, batch, options, suffix=""):
+        """Greedy single-token choice followed by fixed syntax on the same cache."""
+        torch = self.torch
+        out = self.model.model(**batch, use_cache=True, return_dict=True)
+        tokens = [self.tokenizer.convert_tokens_to_ids(opt) for opt in options]
+        rows = self.model.lm_head.weight[tokens]
+        index = int((rows @ out.last_hidden_state[0, -1]).argmax())
+        ids = [tokens[index], *self.tokenizer.encode(suffix, add_special_tokens=False)]
+        batch.clear()
+        batch.update(input_ids=torch.tensor([ids], device=self.device), cache=out.cache)
+        return options[index]
+
+    def ring_order(self, frame, task, count_limit=3):
+        from ...simulation.rings import COLORS
+        colors = list(COLORS)[:count_limit]
+        prompt = ("Extract the requested ring colors in the exact order of the instruction. "
+                  "Translate German colors (rot=red, grün=green, blau=blue) to English. Count only requested rings. "
+                  f"Available colors: {colors}. "
+                  "Format: Count=N Colors=comma-separated list. "
+                  f"Instruction: {task}")
+        with self.torch.inference_mode():
+            batch = self._inputs(frame.rgb, prompt, "Count=")
+            count = int(self._choice(batch, "12345"[:count_limit], " Colors="))
+            order = []
+            for _ in range(count):
+                options = [c for c in colors if c not in order]
+                order.append(self._choice(batch, options, ","))
+            return tuple(order)
+
+    def _verify(self, batch, draft, choices):
+        """Verify all draft digits causally. Only accept an exact greedy match."""
+        torch = self.torch
+        offset = batch["input_ids"].shape[1] - 1
+        ids = self.tokenizer.encode(draft, add_special_tokens=False)
+        digits = [self.ids[c] for c in "0123456789"]
+        positions = [offset+i for i, token in enumerate(ids) if token in digits]
+        if len(positions) != len(choices):
+            return False
+        extra = torch.tensor([ids], device=self.device)
+        inputs = dict(batch)
+        inputs["input_ids"] = torch.cat((batch["input_ids"], extra), dim=1)
+        types = batch["mm_token_type_ids"]
+        inputs["mm_token_type_ids"] = torch.cat((types, torch.zeros_like(extra, dtype=types.dtype)), dim=1)
+        out = self.model.model(**inputs, use_cache=False, return_dict=True)
+        scores = out.last_hidden_state[0, positions] @ self.model.lm_head.weight[digits].T
+        scores[0::7, 4:] = -torch.inf
+        scores[3::7, 3:] = -torch.inf
+        scores[6::7, 0] = -torch.inf
+        return scores.argmax(dim=1).tolist() == choices
+
+    def plan_rings(self, frame, color):
+        start = perf_counter()
+        prompt = (
+            f"Front camera 320x240 pixels. Visible rim measurements: {frame.measurements()}. "
+            f"Fly straight through the {color} ring only. "
+            "Output four [x=000,y=000,d=0] waypoints. d is increasing absolute distance "
+            "in metres from this camera. Example for a center at x=123,y=146: "
+            "[x=123,y=146,d=1],[x=123,y=146,d=2],[x=123,y=146,d=3],[x=123,y=146,d=4]. "
+            f"For all four points copy the x,y pixel of the {color} ring."
+        )
+        with self.torch.inference_mode():
+            batch = self._inputs(frame.rgb, prompt, "[x=")
+            if color in frame.rims:
+                x, y, _ = frame.rims[color]
+                draft = "],".join(f"[x={x:03},y={y:03},d={d}" for d in range(1, 5))[3:]
+                if self._verify(batch, draft, [int(c) for c in draft if c.isdigit()]):
+                    return [(x, y, d) for d in range(1, 5)], 1000*(perf_counter()-start)
+
+            digits = "0123456789"
+            points = []
+
+            def coordinate(first, suffix):
+                return int(self._choice(batch, first) + self._choice(batch, digits)
+                           + self._choice(batch, digits, suffix))
+
+            for _ in range(4):
+                x = coordinate("0123", ",y=")
+                y = coordinate("012", ",d=")
+                d = int(self._choice(batch, "123456789", "],[x="))
+                points.append((x, y, d))
+        return points, 1000*(perf_counter()-start)

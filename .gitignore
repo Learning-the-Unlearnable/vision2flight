@@ -9,3 +9,5 @@ __pycache__/
 # Hugging Face caches inside the repository
 .huggingface/
 .cache/huggingface/
+
+.env
